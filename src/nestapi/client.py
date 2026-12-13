@@ -24,7 +24,6 @@ from .response import Response
 
 _DEFAULT_BASE_URL = "https://open.nestapi.ir"
 
-_HEADERS = {"Accept": "application/json"}
 
 _ERROR_CLASSES: dict[str, type[ApiError]] = {
     "NOT_FOUND": ServiceNotFoundError,
@@ -49,17 +48,19 @@ class _BaseNestApi(ABC, Generic[_HttpClient, _Result]):
 
     def __init__(
         self,
+        apikey: str | None = None,
         version: int = 1,
         base_url: str = _DEFAULT_BASE_URL,
         timeout: float = 30.0,
         client: _HttpClient | None = None,
     ) -> None:
         self._version = _check_version(version)
-        self._base_url = base_url.rstrip("/")
-        self._timeout = timeout
+        self._base_url = _check_base_url(base_url)
+        self._timeout = _check_timeout(timeout)
         self._injected = client is not None
         self._is_copy = False
         self._client = client if client is not None else self._new_client()
+        self._header = _headers(apikey)
 
     def __getattr__(self, name: str) -> Callable[..., _Result]:
         if name.startswith("_"):
@@ -105,17 +106,19 @@ class _BaseNestApi(ABC, Generic[_HttpClient, _Result]):
     def __copy__(self: _Self) -> _Self:
         clone = object.__new__(type(self))
         clone.__dict__.update(self.__dict__)
+        clone._header = dict(self._header)
         clone._is_copy = True
 
         return clone
 
     # httpx clients cannot be pickled, so a default client is rebuilt on load.
+    # An injected client is dropped too: it cannot be pickled either, so the
+    # restored instance gets a fresh default client.
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
-
-        if not self._injected:
-            del state["_client"]
-            state["_is_copy"] = False
+        state.pop("_client", None)
+        state["_injected"] = False
+        state["_is_copy"] = False
 
         return state
 
@@ -162,6 +165,8 @@ class NestApi(_BaseNestApi[httpx.Client, Response]):
     ``api.call("version")``.
 
     Args:
+        apikey: Optional API key, sent as ``Authorization: Bearer <key>``.
+            Without one, no Authorization header is sent.
         version: API version; the ``apis-`` prefix is added automatically.
         base_url: Root of the API.
         timeout: Seconds; applies to the default client only. An injected
@@ -180,7 +185,7 @@ class NestApi(_BaseNestApi[httpx.Client, Response]):
         url = self._prepare(service, params)
 
         try:
-            response = self._client.request(method.upper(), url, headers=_HEADERS)
+            response = self._client.request(method.upper(), url, headers=self._header)
         except (httpx.HTTPError, httpx.InvalidURL) as e:
             raise TransportError(f"Request failed: {e}") from e
 
@@ -225,6 +230,8 @@ class AsyncNestApi(_BaseNestApi[httpx.AsyncClient, Coroutine[Any, Any, Response]
     ``await api.call("version")``.
 
     Args:
+        apikey: Optional API key, sent as ``Authorization: Bearer <key>``.
+            Without one, no Authorization header is sent.
         version: API version; the ``apis-`` prefix is added automatically.
         base_url: Root of the API.
         timeout: Seconds; applies to the default client only. An injected
@@ -243,7 +250,7 @@ class AsyncNestApi(_BaseNestApi[httpx.AsyncClient, Coroutine[Any, Any, Response]
         url = self._prepare(service, params)
 
         try:
-            response = await self._client.request(method.upper(), url, headers=_HEADERS)
+            response = await self._client.request(method.upper(), url, headers=self._header)
         except (httpx.HTTPError, httpx.InvalidURL) as e:
             raise TransportError(f"Request failed: {e}") from e
 
@@ -284,9 +291,55 @@ def _check_version(version: int) -> int:
     return version
 
 
+def _check_base_url(base_url: str) -> str:
+    if not isinstance(base_url, str):
+        raise TypeError(f"base_url must be a string, got {type(base_url).__name__}.")
+
+    base_url = base_url.strip()
+
+    if not base_url:
+        raise ValueError("base_url must not be empty.")
+
+    return base_url.rstrip("/")
+
+
+def _check_timeout(timeout: float) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"timeout must be a number, got {type(timeout).__name__}.")
+
+    if timeout <= 0:
+        raise ValueError("timeout must be positive.")
+
+    return float(timeout)
+
+
+def _headers(apikey: str | None) -> dict[str, str]:
+    headers: dict[str, str] = {"Accept": "application/json"}
+
+    if apikey is None:
+        return headers
+
+    if not isinstance(apikey, str):
+        raise TypeError(f"apikey must be a string or None, got {type(apikey).__name__}.")
+
+    token = apikey.strip()
+
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    return headers
+
 def _to_route(name: str) -> str:
     dashed = "".join(
-        f"-{char}" if index and char.isupper() else char
+        f"-{char}"
+        if index
+        and char.isupper()
+        and (
+            name[index - 1].islower()
+            or name[index - 1].isdigit()
+            or (index + 1 < len(name) and name[index + 1].islower())
+        )
+        else char
         for index, char in enumerate(name)
     )
 
@@ -365,7 +418,18 @@ def _to_error(error: Any, status: int) -> ApiError:
     if not isinstance(message, str):
         message = f"API error (HTTP {status})."
 
-    fallback = ServerError if status >= 500 else ApiError
-    error_class = _ERROR_CLASSES.get(code, fallback)
+    error_class = _ERROR_CLASSES.get(code)
+
+    if error_class is None:
+        if status == 404:
+            error_class = ServiceNotFoundError
+        elif status == 422:
+            error_class = ValidationError
+        elif status == 429:
+            error_class = RateLimitError
+        elif status >= 500:
+            error_class = ServerError
+        else:
+            error_class = ApiError
 
     return error_class(message, code, status, fields.get("details"))
